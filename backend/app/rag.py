@@ -80,16 +80,33 @@ If it is already clear or starts a new topic, return it unchanged.
 Do not answer it. Return only HISTORY or the question."""
 
 
+HISTORY_CUES = re.compile(
+    r"\b(ask\w*|said|say|told|question\w*|discuss\w*|conversation|chat|"
+    r"earlier|previous\w*|before|summar\w*)\b",
+    re.IGNORECASE,
+)
+
+FOLLOW_UP = """Rewrite the latest question so it makes sense on its own.
+Replace words like "it" or "and at 8 g?" with what they refer to.
+If it is already clear or starts a new topic, return it unchanged.
+Do not answer it. Return only the question."""
+
+
 def rewrite_question(question, history):
+    about_chat = bool(HISTORY_CUES.search(question))
+    if not about_chat:
+        # earlier chat questions would only confuse a follow-up
+        history = [m for m in history if m.get("kind") != "history"]
+    history = history[-6:]
     if not history:
         return question
-    # citation numbers from old answers are removed
+
     chat_text = "\n".join(
         f"{m['role']}: {re.sub(r' ?\[[\d, ]+\]', '', m['content'])}"
         for m in history
     )
     reply = llm.invoke([
-        SystemMessage(content=REWRITE),
+        SystemMessage(content=REWRITE if about_chat else FOLLOW_UP),
         HumanMessage(content=f"Conversation:\n{chat_text}\n\nLatest question: {question}"),
     ])
     return reply.text.strip()
@@ -125,7 +142,7 @@ def answer_from_history(session_id, question):
 
 
 def chat(session_id, question):
-    history = get_history(session_id, limit=6)
+    history = get_history(session_id, limit=12)
     standalone = rewrite_question(question, history)
     if standalone.upper().startswith("HISTORY"):
         kind, result = "history", answer_from_history(session_id, question)
