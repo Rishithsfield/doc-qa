@@ -1,7 +1,7 @@
 import base64
 import re
 from pathlib import Path
-
+from app.memory import get_history, save_message
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -62,3 +62,75 @@ def answer(question):
         for n, d in enumerate(docs, start=1) if n in cited
     ]
     return {"answer": reply, "sources": sources}
+
+REWRITE = """You prepare the latest message for a document question-answering app.
+
+First, decide whether it asks about the CHAT ITSELF: what the user asked, what
+was answered, when, or in what order. If so, return exactly: HISTORY
+Examples that are HISTORY:
+- "what was my second last question?"
+- "did I ask about X before? which question number?"
+- "summarise what we discussed"
+- "what did you say about X earlier?"
+
+Otherwise it is about the documents. Rewrite it so it makes sense on its own,
+replacing words like "it" or "and at 8 g?" with what they refer to.
+If it is already clear or starts a new topic, return it unchanged.
+
+Do not answer it. Return only HISTORY or the question."""
+
+
+def rewrite_question(question, history):
+    if not history:
+        return question
+    # citation numbers from old answers are removed
+    chat_text = "\n".join(
+        f"{m['role']}: {re.sub(r' ?\[[\d, ]+\]', '', m['content'])}"
+        for m in history
+    )
+    reply = llm.invoke([
+        SystemMessage(content=REWRITE),
+        HumanMessage(content=f"Conversation:\n{chat_text}\n\nLatest question: {question}"),
+    ])
+    return reply.text.strip()
+
+
+HISTORY_PROMPT = """You answer questions about a chat, using the transcript.
+Numbered lines are the user's questions about documents. "Chat question" lines
+are about the chat itself and are context only, never matches.
+For every question you mention, give its number and copy its exact wording.
+Words like "those" refer to what was discussed in the latest replies.
+If nothing matches, say it was not discussed. Use plain text."""
+
+
+def answer_from_history(session_id, question):
+    lines, number = [], 0
+    for m in get_history(session_id):
+        if m["role"] == "user":
+            if m.get("kind") == "history":
+                lines.append(f"Chat question: {m['content']}")
+            else:
+                number += 1
+                lines.append(f"Question {number}: {m['content']}")
+        elif m["content"] != NOT_FOUND:
+            lines.append(f"Reply: {m['content']}")
+
+    transcript = "\n".join(lines)
+    reply = llm.invoke([
+        SystemMessage(content=HISTORY_PROMPT),
+        HumanMessage(content=f"<transcript>\n{transcript}\n</transcript>\n\n"
+                             f"Current question: {question}"),
+    ])
+    return {"answer": reply.text.strip(), "sources": []}
+
+
+def chat(session_id, question):
+    history = get_history(session_id, limit=6)
+    standalone = rewrite_question(question, history)
+    if standalone.upper().startswith("HISTORY"):
+        kind, result = "history", answer_from_history(session_id, question)
+    else:
+        kind, result = "document", answer(standalone)
+    save_message(session_id, "user", question, kind=kind)
+    save_message(session_id, "assistant", result["answer"], result["sources"], kind)
+    return {**result, "standalone_question": standalone}
