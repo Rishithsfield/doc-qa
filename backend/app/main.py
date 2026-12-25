@@ -9,10 +9,10 @@ from pydantic import BaseModel, Field
 
 from app import config
 from app.describe import describe_figures
-from app.ingest import parse_pdf
+from app.ingest import SUPPORTED_TYPES, parse_document
 from app.memory import get_history
 from app.rag import chat
-from app.store import add_document
+from app.store import add_document, list_documents
 
 app = FastAPI(title="Multimodal Document Q&A")
 app.add_middleware(
@@ -23,12 +23,13 @@ app.add_middleware(
 )
 app.mount("/figures", StaticFiles(directory=config.FIGURE_DIR), name="figures")
 
-ingest_lock = threading.Lock()  # index one PDF at a time
+ingest_lock = threading.Lock()  # index one file at a time
 
 
 class ChatRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=100)
     question: str = Field(min_length=1, max_length=2000)
+    filename: str | None = None
 
 
 def add_image_urls(sources):
@@ -42,33 +43,43 @@ def add_image_urls(sources):
     return cleaned
 
 
+@app.get("/")
+def home():
+    return {"status": "running", "docs": "/docs"}
+
+
+@app.get("/documents")
+def documents():
+    return list_documents()
+
+
 @app.post("/documents")
 def upload_document(file: UploadFile = File(...)):
     name = Path(file.filename or "").name
-    if not name.lower().endswith(".pdf"):
-        raise HTTPException(400, "Please upload a PDF file.")
+    if Path(name).suffix.lower() not in SUPPORTED_TYPES:
+        raise HTTPException(400, "Upload a PDF, DOCX, PPTX, PNG or JPG file.")
 
     path = config.UPLOAD_DIR / name
     path.write_bytes(file.file.read())
 
     with ingest_lock:
         try:
-            chunks, figures = parse_pdf(path)
+            chunks, figures = parse_document(path)
             described = describe_figures(figures, chunks)
             stored = add_document(name, chunks + described)
         except Exception as error:
             print("Indexing failed:", error)
-            raise HTTPException(500, "Could not index this PDF.")
+            raise HTTPException(500, "Could not index this file.")
 
     if not stored:
-        raise HTTPException(422, "No readable content found in this PDF.")
+        raise HTTPException(422, "No readable content found in this file.")
     return {"filename": name, "chunks": len(chunks), "figures": len(described)}
 
 
 @app.post("/chat")
 def ask(request: ChatRequest):
     try:
-        result = chat(request.session_id, request.question.strip())
+        result = chat(request.session_id, request.question.strip(), request.filename)
     except Exception as error:
         print("Chat failed:", error)
         raise HTTPException(502, "Could not get an answer. Please try again.")
@@ -82,7 +93,3 @@ def history(session_id: str):
     for message in messages:
         message["sources"] = add_image_urls(message.get("sources", []))
     return messages
-
-@app.get("/")
-def home():
-    return {"status": "running", "docs": "/docs"}

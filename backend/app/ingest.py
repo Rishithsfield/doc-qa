@@ -1,20 +1,24 @@
+import re
 from itertools import groupby, zip_longest
 from pathlib import Path
 
 from docling.chunking import HybridChunker
-import re
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption
-from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
-from transformers import AutoTokenizer
 from docling_core.transforms.chunker.hierarchical_chunker import (
     ChunkingDocSerializer,
     ChunkingSerializerProvider,
 )
+from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
 from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
+from PIL import Image, ImageOps
+from transformers import AutoTokenizer
 
 from app import config
+
+IMAGE_TYPES = {".png", ".jpg", ".jpeg"}
+SUPPORTED_TYPES = {".pdf", ".docx", ".pptx"} | IMAGE_TYPES
 
 options = PdfPipelineOptions()
 options.do_ocr = False
@@ -30,9 +34,9 @@ tokenizer = HuggingFaceTokenizer(
     max_tokens=512,
 )
 
-# Column detection rules (fractions of page size); adjust if needed
-MIN_BLOCK_WIDTH = 0.25   # ignores short items such as dates and links
-MIN_SIDE_HEIGHT = 0.15   # each column needs this much text
+MIN_BLOCK_WIDTH = 0.25
+MIN_SIDE_HEIGHT = 0.15
+ROW_TOLERANCE = 6
 
 
 def locate(doc, prov):
@@ -67,7 +71,7 @@ def first_prov(chunk):
 
 def page_of(chunk):
     prov = first_prov(chunk)
-    return prov.page_no if prov else 0
+    return prov.page_no if prov else 0  # 0 means no page number
 
 
 def alternate_columns(doc, chunks):
@@ -91,15 +95,12 @@ def alternate_columns(doc, chunks):
     flush()
     return ordered
 
-ROW_TOLERANCE = 6  # items this close vertically (in points) share a row
-
 
 def position(doc, node):
     prov = getattr(node, "prov", None)
     if prov:
         box = locate(doc, prov[0])[0]
         return prov[0].page_no, box.t, box.l
-    # groups such as lists take the position of their first child
     found = [position(doc, child.resolve(doc)) for child in node.children]
     found = [p for p in found if p]
     return min(found) if found else None
@@ -122,6 +123,7 @@ def sort_by_position(doc):
         ref for row in rows for _, ref in sorted(row, key=lambda x: x[0][2])
     ]
 
+
 def set_heading_levels(doc):
     for item in doc.texts:
         if item.label != "section_header":
@@ -129,9 +131,10 @@ def set_heading_levels(doc):
         text = item.text.lstrip()
         number = re.match(r"(\d+(?:\.\d+)*)[.)]?\s", text)
         if text.startswith(("•", "·")):
-            item.level = 2  # bulleted title sits under its section
+            item.level = 2
         elif number:
-            item.level = len(number.group(1).split("."))  # 3.1 -> level 2
+            item.level = len(number.group(1).split("."))
+
 
 class MarkdownTables(ChunkingSerializerProvider):
     def get_serializer(self, doc):
@@ -141,16 +144,17 @@ class MarkdownTables(ChunkingSerializerProvider):
 
 
 def fix_minus(text):
-    # unreadable or control character directly before a number
     return re.sub(r"[\ufffd\x00-\x08\x0e-\x1f]\s*(?=\d)", "-", text)
 
 
-def get_chunks(doc, filename):
-    auto = config.COLUMN_MODE == "auto"
-    column_pages = find_column_pages(doc) if auto else set()
-    if auto and not column_pages:
-        sort_by_position(doc)
-    set_heading_levels(doc)
+def get_chunks(doc, filename, is_pdf):
+    column_pages = set()
+    if is_pdf:  # layout rules are only for PDFs
+        if config.COLUMN_MODE == "auto":
+            column_pages = find_column_pages(doc)
+            if not column_pages:
+                sort_by_position(doc)
+        set_heading_levels(doc)
 
     chunker = HybridChunker(
         tokenizer=tokenizer,
@@ -163,8 +167,6 @@ def get_chunks(doc, filename):
         group = list(group)
         ordered += alternate_columns(doc, group) if page in column_pages else group
 
-    print(f"Two-column pages: {sorted(column_pages) or 'none'}")
-
     return [{
         "text": fix_minus(chunker.contextualize(chunk=chunk)),
         "filename": filename,
@@ -172,23 +174,48 @@ def get_chunks(doc, filename):
         "type": "table" if any(i.label == "table" for i in chunk.meta.doc_items) else "text",
     } for chunk in ordered]
 
-def get_figures(doc, pdf_path):
+
+def save_image(image, name):
+    rgba = image.convert("RGBA")
+    flat = Image.new("RGB", rgba.size, "white")  # no black transparency
+    flat.paste(rgba, mask=rgba.getchannel("A"))
+    flat.thumbnail((1024, 1024))
+    path = config.FIGURE_DIR / f"{name}.png"
+    flat.save(path)
+    return str(path)
+
+
+def get_figures(doc, file_path):
     figures = []
+    prefix = f"{file_path.stem}_{file_path.suffix[1:]}"
     for number, picture in enumerate(doc.pictures, start=1):
         image = picture.get_image(doc)
         if image is None or min(image.size) < 100:
             continue
-        image.thumbnail((1024, 1024))
         page = picture.prov[0].page_no if picture.prov else 0
-        path = config.FIGURE_DIR / f"{pdf_path.stem}_p{page}_{number}.png"
-        image.save(path)
-        figures.append({"filename": pdf_path.name, "page": page,
-                "image_path": str(path),
-                "caption": picture.caption_text(doc)})
+        figures.append({
+            "filename": file_path.name,
+            "page": page,
+            "image_path": save_image(image, f"{prefix}_p{page}_{number}"),
+            "caption": picture.caption_text(doc),
+        })
     return figures
 
 
-def parse_pdf(path):
-    pdf_path = Path(path)
-    doc = converter.convert(pdf_path).document
-    return get_chunks(doc, pdf_path.name), get_figures(doc, pdf_path)
+def parse_document(path):
+    file_path = Path(path)
+    suffix = file_path.suffix.lower()
+
+    if suffix in IMAGE_TYPES:  # the whole file is one figure
+        with Image.open(file_path) as image:
+            upright = ImageOps.exif_transpose(image)
+            saved = save_image(upright, f"{file_path.stem}_{suffix[1:]}")
+        return [], [{"filename": file_path.name, "page": 0,
+                     "image_path": saved, "caption": ""}]
+
+    doc = converter.convert(file_path).document
+    chunks = get_chunks(doc, file_path.name, suffix == ".pdf")
+    return chunks, get_figures(doc, file_path)
+
+
+parse_pdf = parse_document  # keeps the older test scripts working

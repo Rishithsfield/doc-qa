@@ -18,9 +18,9 @@ PROMPT = """Describe this figure from a document so it can be found by search.
 State what type of figure it is, then list its visible labels, values, error codes and connections.
 Use only what you can see. Do not guess unreadable text.
 If it is only a logo or decoration, reply with exactly: SKIP
-
 Keep Greek letters and symbols exact; use the page text to tell θ from 0.
 Leave out categories that are not present, such as error codes.
+Include all readable text in the image, keeping its wording.
 
 Text from the same page, for context:
 {context}"""

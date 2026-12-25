@@ -1,10 +1,15 @@
-from langchain_chroma import Chroma
-from langchain_ollama import OllamaEmbeddings
 import re
 
+from langchain_chroma import Chroma
 from langchain_core.documents import Document
+from langchain_ollama import OllamaEmbeddings
 from rank_bm25 import BM25Okapi
+
 from app import config
+
+STOPWORDS = {"a", "an", "and", "are", "did", "do", "does", "in", "is", "it",
+             "of", "on", "the", "to", "was", "were", "what", "when", "where",
+             "which", "who"}
 
 
 class NomicEmbeddings(OllamaEmbeddings):
@@ -44,11 +49,12 @@ def add_document(filename, items):
 
 
 def tokenize(text):
-    return re.findall(r"\w+(?:\.\d+)?", text.lower())
+    words = re.findall(r"\w+(?:\.\d+)?", text.lower())
+    return [w for w in words if w not in STOPWORDS]
 
 
-def keyword_search(question, k):
-    data = db.get()
+def keyword_search(question, k, where=None):
+    data = db.get(where=where)
     if not data["ids"]:
         return []
     bm25 = BM25Okapi([tokenize(t) for t in data["documents"]])
@@ -60,16 +66,30 @@ def keyword_search(question, k):
     ]
 
 
-def search(question, k=6):
-    vector_docs = db.similarity_search(question, k=20)
-    keyword_docs = keyword_search(question, 20)
+def search(question, k=10, filename=None):
+    where = {"filename": filename} if filename else None
+    vector_docs = db.similarity_search(question, k=20, filter=where)
+    keyword_docs = keyword_search(question, 20, where)
 
     scores, docs = {}, {}
     for results in (vector_docs, keyword_docs):
         for rank, doc in enumerate(results, start=1):
-            key = doc.page_content
+            key = (doc.metadata["filename"], doc.page_content)
             docs[key] = doc
             scores[key] = scores.get(key, 0) + 1 / (60 + rank)  # rank fusion
 
     best = sorted(scores, key=scores.get, reverse=True)[:k]
     return [(docs[key], scores[key]) for key in best]
+
+
+def list_documents():
+    return sorted({m["filename"] for m in db.get()["metadatas"]})
+
+def get_document(filename):
+    # every item of one document, in page order
+    data = db.get(where={"filename": filename})
+    rows = sorted(
+        zip(data["ids"], data["documents"], data["metadatas"]),
+        key=lambda r: (r[2]["page"], int(r[0].rsplit("-", 1)[1])),
+    )
+    return [Document(page_content=t, metadata=m) for _, t, m in rows]
