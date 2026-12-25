@@ -19,6 +19,9 @@ State what type of figure it is, then list its visible labels, values, error cod
 Use only what you can see. Do not guess unreadable text.
 If it is only a logo or decoration, reply with exactly: SKIP
 
+Keep Greek letters and symbols exact; use the page text to tell θ from 0.
+Leave out categories that are not present, such as error codes.
+
 Text from the same page, for context:
 {context}"""
 
@@ -59,5 +62,6 @@ def describe_figures(figures, chunks):
             )
 
         if saved[key] != "SKIP":
-            results.append({**figure, "text": saved[key], "type": "figure"})
+            text = f"{figure.get('caption', '')}\n{saved[key]}".strip()
+            results.append({**figure, "text": text, "type": "figure"})
     return results

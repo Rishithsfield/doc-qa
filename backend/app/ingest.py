@@ -182,7 +182,9 @@ def get_figures(doc, pdf_path):
         page = picture.prov[0].page_no if picture.prov else 0
         path = config.FIGURE_DIR / f"{pdf_path.stem}_p{page}_{number}.png"
         image.save(path)
-        figures.append({"filename": pdf_path.name, "page": page, "image_path": str(path)})
+        figures.append({"filename": pdf_path.name, "page": page,
+                "image_path": str(path),
+                "caption": picture.caption_text(doc)})
     return figures
 
 
