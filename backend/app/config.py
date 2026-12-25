@@ -15,6 +15,7 @@ CHROMA_DIR = BASE_DIR / "data" / "chroma"
 
 THINKING_LEVEL = os.getenv("THINKING_LEVEL", "low")
 COLUMN_MODE = os.getenv("COLUMN_MODE", "auto")  # "off" disables reordering
+DESCRIPTIONS_FILE = BASE_DIR / "data" / "descriptions.json"
 
 for folder in (UPLOAD_DIR, FIGURE_DIR, CHROMA_DIR):
     folder.mkdir(parents=True, exist_ok=True)

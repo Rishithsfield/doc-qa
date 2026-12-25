@@ -8,6 +8,11 @@ from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
 from transformers import AutoTokenizer
+from docling_core.transforms.chunker.hierarchical_chunker import (
+    ChunkingDocSerializer,
+    ChunkingSerializerProvider,
+)
+from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
 
 from app import config
 
@@ -128,12 +133,30 @@ def set_heading_levels(doc):
         elif number:
             item.level = len(number.group(1).split("."))  # 3.1 -> level 2
 
+class MarkdownTables(ChunkingSerializerProvider):
+    def get_serializer(self, doc):
+        return ChunkingDocSerializer(
+            doc=doc, table_serializer=MarkdownTableSerializer()
+        )
+
+
+def fix_minus(text):
+    # unreadable or control character directly before a number
+    return re.sub(r"[\ufffd\x00-\x08\x0e-\x1f]\s*(?=\d)", "-", text)
+
+
 def get_chunks(doc, filename):
-    column_pages = find_column_pages(doc) if config.COLUMN_MODE == "auto" else set()
-    if not column_pages:
+    auto = config.COLUMN_MODE == "auto"
+    column_pages = find_column_pages(doc) if auto else set()
+    if auto and not column_pages:
         sort_by_position(doc)
     set_heading_levels(doc)
-    chunker = HybridChunker(tokenizer=tokenizer, merge_peers=not column_pages)
+
+    chunker = HybridChunker(
+        tokenizer=tokenizer,
+        merge_peers=not column_pages,
+        serializer_provider=MarkdownTables(),
+    )
 
     ordered = []
     for page, group in groupby(chunker.chunk(dl_doc=doc), key=page_of):
@@ -143,12 +166,11 @@ def get_chunks(doc, filename):
     print(f"Two-column pages: {sorted(column_pages) or 'none'}")
 
     return [{
-        "text": chunker.contextualize(chunk=chunk),
+        "text": fix_minus(chunker.contextualize(chunk=chunk)),
         "filename": filename,
         "page": page_of(chunk),
         "type": "table" if any(i.label == "table" for i in chunk.meta.doc_items) else "text",
     } for chunk in ordered]
-
 
 def get_figures(doc, pdf_path):
     figures = []
