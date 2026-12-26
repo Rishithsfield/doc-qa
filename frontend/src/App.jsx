@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  API, askQuestion, deleteChat, listChats, listDocuments,
-  loadHistory, renameChat, uploadPdf,
+  API, askQuestion, deleteChat, deleteDocument, listChats, listDocuments,
+  loadHistory, loadScope, renameChat, saveScope, uploadFile,
 } from "./api";
 
 const ALLOWED = [".pdf", ".docx", ".pptx", ".png", ".jpg", ".jpeg"];
 const isAllowed = (name) => ALLOWED.some((ext) => name.toLowerCase().endsWith(ext));
 const hasFiles = (event) => event.dataTransfer?.types.includes("Files");
 const SUGGESTIONS = ["Summarize the file", "Show me the figures", "List the main topics"];
+
+const NO_SCOPE = { documents: [], use_all: false };
 
 function newSessionId() {
   const id = crypto.randomUUID();
@@ -73,6 +75,7 @@ function SourcePanel({ panel, onClose }) {
                 <img src={API + s.image_url} alt={`Source ${s.id}`} />
               </a>
             )}
+            {s.deleted && <em className="deleted">Source deleted</em>}
             <p>{s.text}</p>
           </article>
         ))}
@@ -88,7 +91,7 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [chats, setChats] = useState([]);
   const [documents, setDocuments] = useState([]);
-  const [selected, setSelected] = useState("");
+  const [scope, setScope] = useState(NO_SCOPE);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -100,16 +103,22 @@ export default function App() {
   const endRef = useRef(null);
   const fileRef = useRef(null);
   const uploadRef = useRef(null);
+  const currentRef = useRef(sessionId);  // chat on screen right now
 
   const refreshChats = () => listChats().then(setChats).catch(() => {});
+  const refreshDocuments = () => listDocuments().then(setDocuments).catch(() => {});
 
   useEffect(() => {
-    listDocuments().then(setDocuments).catch(() => {});
+    refreshDocuments();
     refreshChats();
   }, []);
 
   useEffect(() => {
     let cancelled = false;
+    currentRef.current = sessionId;
+    loadScope(sessionId)
+      .then((data) => !cancelled && setScope(data))
+      .catch(() => {});
     loadHistory(sessionId)
       .then((data) => !cancelled && setMessages(data))
       .catch(() => !cancelled && setError("Could not reach the server."));
@@ -126,6 +135,7 @@ export default function App() {
     if (id === sessionId) return;
     localStorage.setItem("sessionId", id);
     setMessages([]);
+    setScope(NO_SCOPE);
     setPanel(null);
     setError("");
     setSessionId(id);
@@ -150,19 +160,56 @@ export default function App() {
       await deleteChat(chat.session_id);
       if (chat.session_id === sessionId) startChat();
       refreshChats();
+      refreshDocuments();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function updateScope(next) {
+    setScope(next);
+    try {
+      await saveScope(sessionId, next);
+      refreshDocuments();
+      refreshChats();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  function toggleDocument(name) {
+    const attached = scope.documents.includes(name);
+    updateScope({
+      use_all: false,
+      documents: attached
+        ? scope.documents.filter((d) => d !== name)
+        : [...scope.documents, name],
+    });
+  }
+
+  async function handleDeleteDocument({ name, chats: count }) {
+    const used = count ? ` It is attached to ${count} chat(s).` : "";
+    if (!window.confirm(`Delete "${name}" for good?${used}`)) return;
+    try {
+      await deleteDocument(name);
+      setPanel(null);
+      refreshDocuments();
+      refreshChats();
+      setScope(await loadScope(sessionId));
+      setMessages(await loadHistory(sessionId));
     } catch (err) {
       setError(err.message);
     }
   }
 
   async function ask(question) {
-    if (!question || busy) return;
+    if (!question || busy || uploading) return;
     setInput("");
     setError("");
     setBusy(true);
     setMessages((m) => [...m, { role: "user", content: question }]);
     try {
-      const r = await askQuestion(sessionId, question, selected);
+      const r = await askQuestion(sessionId, question);
       setMessages((m) => [...m, { role: "assistant", content: r.answer, sources: r.sources }]);
       refreshChats();
     } catch (err) {
@@ -190,25 +237,29 @@ export default function App() {
     const update = (index, state, detail) =>
       setUploads((list) => list.map((u, i) => (i === index ? { ...u, state, detail } : u)));
 
-    const done = [];
+    const target = sessionId;  // files belong to the chat they were added in
     for (const [index, file] of files.entries()) {
       if (!isAllowed(file.name)) continue;
       update(index, "working", "Indexing…");
       try {
-        const r = await uploadPdf(file);
-        update(index, "done", `${r.chunks} chunks, ${r.figures} figures`);
-        done.push(r.filename);
+        let r;
+        try {
+          r = await uploadFile(file, target);
+        } catch (err) {
+          if (err.status !== 409 || !window.confirm(`${err.message} Replace it?`)) throw err;
+          r = await uploadFile(file, target, true);
+        }
+        update(index, "done", r.reused
+          ? `Already indexed as ${r.filename}, attached`
+          : `${r.chunks} chunks, ${r.figures} figures`);
       } catch (err) {
         update(index, "failed", err.message);
       }
     }
-    if (done.length) {
-      try {
-        setDocuments(await listDocuments());
-        setSelected(done.length === 1 ? done[0] : "");
-      } catch {
-        setError("Uploaded, but the document list could not be refreshed.");
-      }
+    await refreshDocuments();
+    refreshChats();
+    if (currentRef.current === target) {
+      await loadScope(target).then(setScope).catch(() => {});
     }
     setUploading(false);
   }
@@ -246,6 +297,22 @@ export default function App() {
 
   const composer = (
     <form className="composer glass" onSubmit={(e) => { e.preventDefault(); ask(input.trim()); }}>
+      {(scope.use_all || scope.documents.length > 0) && (
+        <div className="attached">
+          {scope.use_all ? (
+            <span className="tag">All documents
+              <button type="button" aria-label="Stop using all documents"
+                onClick={() => updateScope({ ...scope, use_all: false })}>✕</button>
+            </span>
+          ) : scope.documents.map((name) => (
+            <span key={name} className="tag" title={name}>
+              <b>{name}</b>
+              <button type="button" aria-label={`Remove ${name}`}
+                onClick={() => toggleDocument(name)}>✕</button>
+            </span>
+          ))}
+        </div>
+      )}
       <textarea
         value={input}
         rows={1}
@@ -263,11 +330,19 @@ export default function App() {
       <div className="row">
         <button type="button" className="icon" disabled={uploading}
           onClick={() => fileRef.current.click()} aria-label="Upload files">＋</button>
-        <select value={selected} onChange={(e) => setSelected(e.target.value)} aria-label="Search in">
-          <option value="">All documents</option>
-          {documents.map((d) => <option key={d} value={d}>{d}</option>)}
+        <select value="" aria-label="Add existing document"
+          onChange={(e) => {
+            const value = e.target.value;
+            if (value === "*") updateScope({ ...scope, use_all: true });
+            else if (value) toggleDocument(value);
+          }}>
+          <option value="">Add existing…</option>
+          {!scope.use_all && <option value="*">All documents</option>}
+          {documents.filter((d) => !scope.documents.includes(d.name)).map((d) => (
+            <option key={d.name} value={d.name}>{d.name}</option>
+          ))}
         </select>
-        <button className="send" disabled={busy || !input.trim()} aria-label="Send">↑</button>
+        <button className="send" disabled={busy || uploading || !input.trim()} aria-label="Send">↑</button>
       </div>
     </form>
   );
@@ -301,10 +376,14 @@ export default function App() {
             <h2>Documents</h2>
             {!documents.length && <p className="hint">Drop a file to begin.</p>}
             {documents.map((d) => (
-              <div key={d} className={`item ${d === selected ? "active" : ""}`}>
-                <button className="label" title={d} onClick={() => setSelected(d === selected ? "" : d)}>
-                  {d}
+              <div key={d.name}
+                className={`item ${scope.documents.includes(d.name) ? "active" : ""}`}>
+                <button className="label" title={`Attach or remove ${d.name}`}
+                  onClick={() => toggleDocument(d.name)}>
+                  {d.name}
                 </button>
+                <button className="icon tool" onClick={() => handleDeleteDocument(d)}
+                  disabled={busy || uploading} aria-label="Delete document">✕</button>
               </div>
             ))}
           </div>
@@ -340,7 +419,7 @@ export default function App() {
         <div className="column dock">
           {error && <div className="notice error" role="alert">{error}</div>}
           {composer}
-          {empty && selected && (
+          {empty && !scope.use_all && scope.documents.length === 1 && (
             <div className="suggestions">
               {SUGGESTIONS.map((s) => (
                 <button key={s} className="chip" onClick={() => ask(s)}>{s}</button>

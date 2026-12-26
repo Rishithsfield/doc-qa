@@ -1,4 +1,7 @@
+import hashlib
+import json
 import re
+from pathlib import Path
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
@@ -48,6 +51,32 @@ def add_document(filename, items):
     return len(items)
 
 
+def image_paths(filename):
+    data = db.get(where={"filename": filename})
+    return {m["image_path"] for m in data["metadatas"] if m.get("image_path")}
+
+
+def remove_images(paths):
+    saved = {}
+    if config.DESCRIPTIONS_FILE.exists():
+        saved = json.loads(config.DESCRIPTIONS_FILE.read_text(encoding="utf-8"))
+    for path in map(Path, paths):
+        if path.exists():
+            saved.pop(hashlib.sha256(path.read_bytes()).hexdigest(), None)
+            path.unlink()
+    if config.DESCRIPTIONS_FILE.exists():
+        config.DESCRIPTIONS_FILE.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+
+
+def delete_document(filename):
+    images = image_paths(filename)
+    ids = db.get(where={"filename": filename})["ids"]
+    if ids:
+        db.delete(ids=ids)
+    remove_images(images)
+    (config.UPLOAD_DIR / filename).unlink(missing_ok=True)
+
+
 def tokenize(text):
     words = re.findall(r"\w+(?:\.\d+)?", text.lower())
     return [w for w in words if w not in STOPWORDS]
@@ -66,8 +95,9 @@ def keyword_search(question, k, where=None):
     ]
 
 
-def search(question, k=10, filename=None):
-    where = {"filename": filename} if filename else None
+def search(question, k=10, filenames=None):
+    # filenames=None searches every document
+    where = {"filename": {"$in": filenames}} if filenames else None
     vector_docs = db.similarity_search(question, k=20, filter=where)
     keyword_docs = keyword_search(question, 20, where)
 
@@ -84,6 +114,7 @@ def search(question, k=10, filename=None):
 
 def list_documents():
     return sorted({m["filename"] for m in db.get()["metadatas"]})
+
 
 def get_document(filename):
     # every item of one document, in page order

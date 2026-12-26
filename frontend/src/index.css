@@ -115,3 +115,9 @@ option { background: #111113; }
   .sidebar { left: 0; }
   .panel { right: 0; margin-left: 10px; width: min(340px, calc(100vw - 20px)); }
 }
+
+.attached { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.tag { display: flex; align-items: center; gap: 8px; max-width: 260px; padding: 4px 6px 4px 12px; font-size: 0.78rem; background: var(--hover); border: 1px solid var(--line); border-radius: 999px; }
+.tag b { font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tag button { font-size: 0.7rem; padding: 0 4px; border-radius: 50%; }
+.deleted { display: block; margin-top: 6px; font-size: 0.78rem; color: #ff9eab; }
