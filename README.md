@@ -1,10 +1,6 @@
 # DocLens: Multimodal Document Q&A
 
-![CI](https://github.com/Rishithsfield/doc-qa/actions/workflows/ci.yml/badge.svg)
-
 Ask questions about your documents, including their tables and figures, and get answers with cited sources.
-
-![DocLens screenshot](docs/screenshot.png)
 
 ## Features
 - Upload PDF, DOCX, PPTX, PNG or JPG files, by button or drag and drop
