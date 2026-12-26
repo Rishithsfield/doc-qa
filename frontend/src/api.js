@@ -10,20 +10,24 @@ async function request(path, options) {
   return data;
 }
 
+const send = (path, method, body) =>
+  request(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+  });
+
 export function uploadPdf(file) {
   const body = new FormData();
   body.append("file", file);
   return request("/documents", { method: "POST", body });
 }
 
-export function askQuestion(sessionId, question, filename) {
-  return request("/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: sessionId, question, filename: filename || null }),
-  });
-}
+export const askQuestion = (sessionId, question, filename) =>
+  send("/chat", "POST", { session_id: sessionId, question, filename: filename || null });
 
 export const listDocuments = () => request("/documents");
-
-export const loadHistory = (sessionId) => request(`/chat/${sessionId}`);
+export const loadHistory = (id) => request(`/chat/${id}`);
+export const listChats = () => request("/chats");
+export const renameChat = (id, title) => send(`/chats/${id}`, "PATCH", { title });
+export const deleteChat = (id) => send(`/chats/${id}`, "DELETE");

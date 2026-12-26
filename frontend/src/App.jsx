@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { API, askQuestion, listDocuments, loadHistory, uploadPdf } from "./api";
+import {
+  API, askQuestion, deleteChat, listChats, listDocuments,
+  loadHistory, renameChat, uploadPdf,
+} from "./api";
 
 const ALLOWED = [".pdf", ".docx", ".pptx", ".png", ".jpg", ".jpeg"];
 const isAllowed = (name) => ALLOWED.some((ext) => name.toLowerCase().endsWith(ext));
 const hasFiles = (event) => event.dataTransfer?.types.includes("Files");
+const SUGGESTIONS = ["Summarize the file", "Show me the figures", "List the main topics"];
 
 function newSessionId() {
   const id = crypto.randomUUID();
@@ -11,22 +15,69 @@ function newSessionId() {
   return id;
 }
 
-function Sources({ sources }) {
-  if (!sources?.length) return null;
+function Answer({ message, onCite }) {
+  const sources = message.sources || [];
+  const figures = sources.filter((s) => s.image_url);
+  const parts = message.content.split(/(\[[\d,\s]+\])/g);
   return (
-    <div className="sources">
-      {sources.filter((s) => s.image_url).map((s) => (
-        <a key={`img-${s.id}`} href={API + s.image_url} target="_blank" rel="noreferrer">
-          <img src={API + s.image_url} alt={`Figure from ${s.filename}`} />
-        </a>
-      ))}
-      {sources.map((s) => (
-        <details key={s.id} className="source">
-          <summary>[{s.id}] {s.filename}{s.page ? ` · page ${s.page}` : ""} · {s.type}</summary>
-          <p>{s.text}</p>
-        </details>
-      ))}
-    </div>
+    <>
+      <div className="text">
+        {parts.map((part, i) => {
+          if (!/^\[[\d,\s]+\]$/.test(part)) return part;
+          return part.match(/\d+/g).map((n) => (
+            <button key={`${i}-${n}`} className="cite" onClick={() => onCite(sources, Number(n))}>
+              {n}
+            </button>
+          ));
+        })}
+      </div>
+      {figures.length > 0 && (
+        <div className="figures">
+          {figures.map((s) => (
+            <button key={s.id} className="figure" onClick={() => onCite(sources, s.id)}>
+              <img src={API + s.image_url} alt={`Figure from page ${s.page}`} loading="lazy" />
+              <span>{s.page ? `Page ${s.page}` : s.filename}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {sources.length > 0 && (
+        <button className="chip" onClick={() => onCite(sources)}>
+          {sources.length} {sources.length === 1 ? "source" : "sources"}
+        </button>
+      )}
+    </>
+  );
+}
+
+function SourcePanel({ panel, onClose }) {
+  const activeRef = useRef(null);
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: "nearest" });
+  }, [panel]);
+
+  return (
+    <aside className="panel glass">
+      <header>
+        <h2>Sources</h2>
+        <button className="icon" onClick={onClose} aria-label="Close sources">✕</button>
+      </header>
+      <div className="scroll">
+        {panel.sources.map((s) => (
+          <article key={s.id} ref={s.id === panel.active ? activeRef : null}
+            className={`card ${s.id === panel.active ? "active" : ""}`}>
+            <h3>[{s.id}] {s.filename}</h3>
+            <small>{s.page ? `Page ${s.page} · ` : ""}{s.type}</small>
+            {s.image_url && (
+              <a href={API + s.image_url} target="_blank" rel="noreferrer">
+                <img src={API + s.image_url} alt={`Source ${s.id}`} />
+              </a>
+            )}
+            <p>{s.text}</p>
+          </article>
+        ))}
+      </div>
+    </aside>
   );
 }
 
@@ -35,19 +86,26 @@ export default function App() {
     () => localStorage.getItem("sessionId") || newSessionId()
   );
   const [messages, setMessages] = useState([]);
+  const [chats, setChats] = useState([]);
+  const [documents, setDocuments] = useState([]);
+  const [selected, setSelected] = useState("");
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploads, setUploads] = useState([]);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
-  const [documents, setDocuments] = useState([]);
-  const [selected, setSelected] = useState("");
+  const [panel, setPanel] = useState(null);
+  const [sidebar, setSidebar] = useState(() => window.innerWidth > 800);
   const endRef = useRef(null);
+  const fileRef = useRef(null);
   const uploadRef = useRef(null);
+
+  const refreshChats = () => listChats().then(setChats).catch(() => {});
 
   useEffect(() => {
     listDocuments().then(setDocuments).catch(() => {});
+    refreshChats();
   }, []);
 
   useEffect(() => {
@@ -62,6 +120,60 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy]);
 
+  function openChat(id) {
+    if (busy) return;
+    if (window.innerWidth <= 800) setSidebar(false);
+    if (id === sessionId) return;
+    localStorage.setItem("sessionId", id);
+    setMessages([]);
+    setPanel(null);
+    setError("");
+    setSessionId(id);
+  }
+
+  const startChat = () => openChat(newSessionId());
+
+  async function handleRename(chat) {
+    const title = window.prompt("Rename chat", chat.title)?.trim();
+    if (!title) return;
+    try {
+      await renameChat(chat.session_id, title);
+      refreshChats();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleDelete(chat) {
+    if (!window.confirm(`Delete "${chat.title}"?`)) return;
+    try {
+      await deleteChat(chat.session_id);
+      if (chat.session_id === sessionId) startChat();
+      refreshChats();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function ask(question) {
+    if (!question || busy) return;
+    setInput("");
+    setError("");
+    setBusy(true);
+    setMessages((m) => [...m, { role: "user", content: question }]);
+    try {
+      const r = await askQuestion(sessionId, question, selected);
+      setMessages((m) => [...m, { role: "assistant", content: r.answer, sources: r.sources }]);
+      refreshChats();
+    } catch (err) {
+      setError(err.message);
+      setInput(question);
+      setMessages((m) => m.slice(0, -1));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function uploadFiles(files) {
     if (!files.length) return;
     if (uploading) {
@@ -75,12 +187,11 @@ export default function App() {
       state: isAllowed(f.name) ? "waiting" : "failed",
       detail: isAllowed(f.name) ? "Waiting" : "Unsupported file type",
     })));
-
     const update = (index, state, detail) =>
       setUploads((list) => list.map((u, i) => (i === index ? { ...u, state, detail } : u)));
 
     const done = [];
-    for (const [index, file] of files.entries()) {  // one at a time
+    for (const [index, file] of files.entries()) {
       if (!isAllowed(file.name)) continue;
       update(index, "working", "Indexing…");
       try {
@@ -91,7 +202,6 @@ export default function App() {
         update(index, "failed", err.message);
       }
     }
-
     if (done.length) {
       try {
         setDocuments(await listDocuments());
@@ -103,14 +213,12 @@ export default function App() {
     setUploading(false);
   }
 
-  // keep the drop handler pointing at the latest state
   useEffect(() => {
     uploadRef.current = uploadFiles;
   });
 
   useEffect(() => {
-    let depth = 0;  // dragenter and dleave also fire for child elements
-
+    let depth = 0;
     const enter = (e) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
@@ -125,120 +233,152 @@ export default function App() {
     };
     const drop = (e) => {
       if (!hasFiles(e)) return;
-      e.preventDefault();  // stops the browser opening the file
+      e.preventDefault();
       depth = 0;
       setDragging(false);
       uploadRef.current([...e.dataTransfer.files]);
     };
-
     const events = { dragenter: enter, dragover: over, dragleave: leave, drop };
     Object.entries(events).forEach(([name, fn]) => window.addEventListener(name, fn));
     return () =>
       Object.entries(events).forEach(([name, fn]) => window.removeEventListener(name, fn));
   }, []);
 
-  function handlePick(event) {
-    const files = [...event.target.files];
-    event.target.value = "";
-    uploadFiles(files);
-  }
+  const composer = (
+    <form className="composer glass" onSubmit={(e) => { e.preventDefault(); ask(input.trim()); }}>
+      <textarea
+        value={input}
+        rows={1}
+        maxLength={2000}
+        placeholder="Ask about your documents…"
+        aria-label="Question"
+        onChange={(e) => setInput(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            ask(input.trim());
+          }
+        }}
+      />
+      <div className="row">
+        <button type="button" className="icon" disabled={uploading}
+          onClick={() => fileRef.current.click()} aria-label="Upload files">＋</button>
+        <select value={selected} onChange={(e) => setSelected(e.target.value)} aria-label="Search in">
+          <option value="">All documents</option>
+          {documents.map((d) => <option key={d} value={d}>{d}</option>)}
+        </select>
+        <button className="send" disabled={busy || !input.trim()} aria-label="Send">↑</button>
+      </div>
+    </form>
+  );
 
-  async function handleSend(event) {
-    event.preventDefault();
-    const question = input.trim();
-    if (!question || busy) return;
-    setInput("");
-    setError("");
-    setBusy(true);
-    setMessages((m) => [...m, { role: "user", content: question }]);
-    try {
-      const r = await askQuestion(sessionId, question, selected);
-      setMessages((m) => [...m, { role: "assistant", content: r.answer, sources: r.sources }]);
-    } catch (err) {
-      setError(err.message);
-      setInput(question);
-      setMessages((m) => m.slice(0, -1));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function handleNewChat() {
-    setMessages([]);
-    setError("");
-    setSessionId(newSessionId());
-  }
+  const empty = !messages.length && !busy;
 
   return (
-    <main className="app">
-      <header className="glass bar">
-        <div>
-          <h1>DocLens</h1>
-          <span className="muted">Drop files anywhere, then ask</span>
-        </div>
-        <div className="actions">
-          <select className="button" value={selected} onChange={(e) => setSelected(e.target.value)}>
-            <option value="">All documents</option>
-            {documents.map((d) => <option key={d} value={d}>{d}</option>)}
-          </select>
-          <label className={`button ${uploading ? "disabled" : ""}`} tabIndex={0}
-            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.click()}>
-            {uploading ? "Indexing…" : "Upload files"}
-            <input type="file" multiple accept={ALLOWED.join(",")} onChange={handlePick}
-              disabled={uploading} hidden />
-          </label>
-          <button className="button" onClick={handleNewChat} disabled={busy}>New chat</button>
-        </div>
-      </header>
+    <div className="layout">
+      {sidebar && (
+        <nav className="sidebar glass">
+          <header>
+            <span className="brand"><i /> DocLens</span>
+            <button className="icon" onClick={() => setSidebar(false)} aria-label="Hide sidebar">⟨</button>
+          </header>
+          <button className="new" onClick={startChat} disabled={busy}>＋ New chat</button>
 
-      {uploads.length > 0 && (
-        <div className="glass uploads" aria-live="polite">
-          {uploads.map((u, i) => (
-            <div key={i} className={`upload ${u.state}`}>
-              <span>{u.name}</span>
-              <span>{u.detail}</span>
+          <div className="scroll">
+            <h2>Chats</h2>
+            {!chats.length && <p className="hint">No saved chats yet.</p>}
+            {chats.map((c) => (
+              <div key={c.session_id} className={`item ${c.session_id === sessionId ? "active" : ""}`}>
+                <button className="label" onClick={() => openChat(c.session_id)} disabled={busy}>
+                  {c.title}
+                </button>
+                <button className="icon tool" onClick={() => handleRename(c)} aria-label="Rename chat">✎</button>
+                <button className="icon tool" onClick={() => handleDelete(c)} disabled={busy}
+                  aria-label="Delete chat">✕</button>
+              </div>
+            ))}
+
+            <h2>Documents</h2>
+            {!documents.length && <p className="hint">Drop a file to begin.</p>}
+            {documents.map((d) => (
+              <div key={d} className={`item ${d === selected ? "active" : ""}`}>
+                <button className="label" title={d} onClick={() => setSelected(d === selected ? "" : d)}>
+                  {d}
+                </button>
+              </div>
+            ))}
+          </div>
+        </nav>
+      )}
+
+      <main className={empty ? "empty" : ""}>
+        {!sidebar && (
+          <button className="icon menu glass" onClick={() => setSidebar(true)} aria-label="Show sidebar">☰</button>
+        )}
+
+        {empty ? (
+          <div className="welcome">
+            <h1>What would you like to know?</h1>
+            <p>Drop a file anywhere, then ask. Answers cite their sources.</p>
+          </div>
+        ) : (
+          <section className="thread">
+            <div className="column">
+              {messages.map((m, i) => (
+                <div key={i} className={`message ${m.role}`}>
+                  {m.role === "user"
+                    ? <div className="text">{m.content}</div>
+                    : <Answer message={m} onCite={(sources, active) => setPanel({ sources, active })} />}
+                </div>
+              ))}
+              {busy && <div className="thinking"><i /> Reading your documents…</div>}
+              <div ref={endRef} />
             </div>
-          ))}
-          {!uploading && (
-            <button className="button" onClick={() => setUploads([])}>Dismiss</button>
+          </section>
+        )}
+
+        <div className="column dock">
+          {error && <div className="notice error" role="alert">{error}</div>}
+          {composer}
+          {empty && selected && (
+            <div className="suggestions">
+              {SUGGESTIONS.map((s) => (
+                <button key={s} className="chip" onClick={() => ask(s)}>{s}</button>
+              ))}
+            </div>
           )}
         </div>
+      </main>
+
+      {panel && <SourcePanel panel={panel} onClose={() => setPanel(null)} />}
+
+      {uploads.length > 0 && (
+        <div className="toast glass" aria-live="polite">
+          {uploads.map((u, i) => (
+            <div key={i} className={u.state}>
+              <span>{u.name}</span>
+              <small>{u.detail}</small>
+            </div>
+          ))}
+          {!uploading && <button className="chip" onClick={() => setUploads([])}>Dismiss</button>}
+        </div>
       )}
 
-      <section className="glass chat">
-        {!messages.length && !busy && (
-          <p className="empty muted">Drag files here or use Upload, then ask a question.</p>
-        )}
-        {messages.map((m, i) => (
-          <div key={i} className={`message ${m.role}`}>
-            <div className="text">{m.content}</div>
-            <Sources sources={m.sources} />
-          </div>
-        ))}
-        {busy && <div className="message assistant muted pulse">Searching the documents…</div>}
-        <div ref={endRef} />
-      </section>
-
-      {error && <div className="glass error">{error}</div>}
-
-      <form className="glass composer" onSubmit={handleSend}>
-        <input
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask a question or a follow-up…"
-          maxLength={2000}
-        />
-        <button className="button primary" disabled={busy || !input.trim()}>Send</button>
-      </form>
-
       {dragging && (
-        <div className="drop-overlay">
-          <div className="glass drop-box">
+        <div className="overlay">
+          <div className="glass">
             <strong>Drop to upload</strong>
-            <span className="muted">PDF, DOCX, PPTX, PNG or JPG</span>
+            <span>PDF, DOCX, PPTX, PNG or JPG</span>
           </div>
         </div>
       )}
-    </main>
+
+      <input ref={fileRef} type="file" multiple hidden accept={ALLOWED.join(",")}
+        onChange={(e) => {
+          const files = [...e.target.files];
+          e.target.value = "";
+          uploadFiles(files);
+        }} />
+    </div>
   );
 }

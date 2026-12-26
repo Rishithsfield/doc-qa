@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from app import config
 from app.describe import describe_figures
 from app.ingest import SUPPORTED_TYPES, parse_document
-from app.memory import get_history
+from app.memory import delete_chat, get_history, list_chats, rename_chat
 from app.rag import chat
 from app.store import add_document, list_documents
 
@@ -93,3 +93,23 @@ def history(session_id: str):
     for message in messages:
         message["sources"] = add_image_urls(message.get("sources", []))
     return messages
+
+class RenameRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+
+
+@app.get("/chats")
+def chats():
+    return list_chats()
+
+
+@app.patch("/chats/{session_id}")
+def rename(session_id: str, request: RenameRequest):
+    rename_chat(session_id, request.title.strip())
+    return {"ok": True}
+
+
+@app.delete("/chats/{session_id}")
+def remove(session_id: str):
+    delete_chat(session_id)
+    return {"ok": True}
